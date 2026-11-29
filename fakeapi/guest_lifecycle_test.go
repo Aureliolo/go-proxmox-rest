@@ -152,6 +152,50 @@ func TestQemuClone(t *testing.T) {
 	}
 }
 
+// A full clone copies each disk at its volume's size, as a drive attached
+// by its volume alone names no size.
+func TestQemuCloneVolumeSize(t *testing.T) {
+	cl := fakeapi.NewCluster(t, fakeapi.WithNodes("pve1"))
+	cl.Node("pve1").AddStorage("local-lvm", "lvmthin",
+		fakeapi.WithVolume(storage.Volume{VolID: "local-lvm:vm-100-disk-0", VMID: 100, Size: 2 << 30}),
+		fakeapi.WithVolume(storage.Volume{VolID: "local-lvm:vm-100-disk-1", VMID: 100, Size: 1500}))
+	cl.Node("pve1").AddVM(100, &qemu.Config{SCSI: map[int]qemu.Drive{
+		0: {File: "local-lvm:vm-100-disk-0"},
+		1: {File: "local-lvm:vm-100-disk-1"},
+	}})
+
+	c := cl.Client(t)
+	full := true
+
+	tk, err := c.Nodes("pve1").Qemu().Clone(context.Background(), 100, &qemu.CloneOptions{NewID: 101, Full: &full})
+	if err := waitTask(t, tk, err); err != nil {
+		t.Fatalf("clone: %v", err)
+	}
+
+	cfg, err := c.Nodes("pve1").Qemu().Config(context.Background(), 101, nil)
+	if err != nil {
+		t.Fatalf("config: %v", err)
+	}
+
+	if cfg.SCSI[0].File != "local-lvm:vm-101-disk-0" || cfg.SCSI[0].Size != "2G" {
+		t.Fatalf("clone drive should name the copy and its size: %+v", cfg.SCSI[0])
+	}
+
+	// A size that is not a whole number of kilobytes stays in bytes.
+	if cfg.SCSI[1].Size != "1500" {
+		t.Fatalf("a drive of 1500 bytes should say so, got %q", cfg.SCSI[1].Size)
+	}
+
+	vols, err := c.Nodes("pve1").Storage().Content("local-lvm").List(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("content: %v", err)
+	}
+
+	if i := slices.IndexFunc(vols, func(v storage.Volume) bool { return v.VolID == "local-lvm:vm-101-disk-0" }); i < 0 || vols[i].Size != 2<<30 {
+		t.Fatalf("clone volume should have its source's size: %+v", vols)
+	}
+}
+
 func TestQemuDelete(t *testing.T) {
 	cl := fakeapi.NewCluster(t, fakeapi.WithNodes("pve1"), fakeapi.WithPool("karpenter"))
 	seedTemplate(cl)

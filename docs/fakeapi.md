@@ -293,7 +293,7 @@ structure that could drift from what the client actually sends.
 | `/nodes/{node}/qemu/{vmid}/status/current` | GET | `nodes/qemu` | |
 | `/nodes/{node}/qemu/{vmid}/status/{start,stop,reset,shutdown,reboot,suspend,resume}` | POST | `nodes/qemu` | flips `vmState.status`; always task-backed like real Proxmox |
 | `/nodes/{node}/qemu/{vmid}/resize` | PUT | `nodes/qemu` | rewrites the target disk's `size=` property |
-| `/nodes/{node}/qemu/{vmid}/clone` | POST | `nodes/qemu` | task; each disk becomes `vm-<newid>-disk-<n>` on the target storage, NICs get new MACs, `smbios1` a new UUID, joins `pool` |
+| `/nodes/{node}/qemu/{vmid}/clone` | POST | `nodes/qemu` | task; each disk becomes `vm-<newid>-disk-<n>` on the target storage at its source volume's size, NICs get new MACs, `smbios1` a new UUID, joins `pool` |
 | `/nodes/{node}/qemu/{vmid}` | DELETE | `nodes/qemu` | task; refuses a running guest; removes the guest's own disks (`vm-`/`base-<vmid>-`) and pool membership, not volumes it merely references |
 | `/nodes/{node}/qemu/{vmid}/cloudinit` | PUT | `nodes/qemu` | only checks the guest exists; no drive contents are modeled |
 | `/nodes/{node}/qemu/{vmid}/firewall/options` | GET/PUT | `nodes/qemu/firewall` | |
