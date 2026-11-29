@@ -429,8 +429,16 @@ cluster.ClearFaults()
 A fault matches the route alone, never "the n-th call": a test that fails
 the third `GET .../config` would break whenever the caller's read count
 changes, without its behavior changing. `WithFaultMessage` sets the error
-text. `Cluster.Client` retries a failed request with millisecond waits, so
-faults don't slow a test down.
+text and `WithFaultStatus` the HTTP status, which must be 400 to 599.
+`AsDelay(wait)` fails nothing: it handles each matching request at once and
+holds the answer in `wait`, as Proxmox applies a request whose client gave
+up waiting and only loses the answer. A test can act while a call is in
+flight, or let an answer never come. A guest agent command also matches a
+fault on its own route, such as
+`POST /nodes/{node}/qemu/{vmid}/agent/fsfreeze-thaw`, and that fault wins
+over one on the route `POST /nodes/{node}/qemu/{vmid}/agent/{command}` all
+of them share. `Cluster.Client` retries a failed request with millisecond
+waits, so faults don't slow a test down.
 
 ## 10. Error responses & the `Is*` predicates
 
