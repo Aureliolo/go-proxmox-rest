@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -50,7 +51,9 @@ func TestClusterStatusAndResources(t *testing.T) {
 		t.Fatalf("expected 3 nodes, got %d: %+v", len(status.Nodes), status.Nodes)
 	}
 
-	cl.Node("pve1").AddVM(100, &qemu.Config{Name: "web-01"})
+	tags := qemu.Tags{"web"}
+	isTemplate := true
+	web := cl.Node("pve1").AddVM(100, &qemu.Config{Name: "web-01", Tags: &tags, Template: &isTemplate})
 
 	resources, err := c.Cluster().Resources().List(ctx, cluster.ListFilter{Type: cluster.ResourceTypeVM})
 	if err != nil {
@@ -58,6 +61,30 @@ func TestClusterStatusAndResources(t *testing.T) {
 	}
 	if len(resources) != 1 || resources[0].VMID != 100 || resources[0].Name != "web-01" {
 		t.Fatalf("unexpected resources: %+v", resources)
+	}
+
+	if resources[0].Template != 1 {
+		t.Fatalf("a template should be flagged: %+v", resources[0])
+	}
+
+	// Proxmox lists a guest its node has not reported yet as unknown, with
+	// no name and no template flag, but with the tags of its config.
+	web.SetUnreported(true)
+
+	resources, err = c.Cluster().Resources().List(ctx, cluster.ListFilter{Type: cluster.ResourceTypeVM})
+	if err != nil {
+		t.Fatalf("cluster resources: %v", err)
+	}
+	if len(resources) != 1 || resources[0].Status != "unknown" || resources[0].Name != "" || resources[0].Template != 0 ||
+		!slices.Equal(resources[0].Tags, []string{"web"}) {
+		t.Fatalf("an unreported VM should be listed as unknown with its tags: %+v", resources)
+	}
+
+	web.SetUnreported(false)
+
+	resources, err = c.Cluster().Resources().List(ctx, cluster.ListFilter{Type: cluster.ResourceTypeVM})
+	if err != nil || len(resources) != 1 || resources[0].Name != "web-01" {
+		t.Fatalf("a reported VM should be listed in full again: %+v, %v", resources, err)
 	}
 }
 

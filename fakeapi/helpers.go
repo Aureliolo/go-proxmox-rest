@@ -78,3 +78,19 @@ func sizeToBytes(s string) int64 {
 
 	return int64(n * float64(mult))
 }
+
+// formatSize writes bytes as Proxmox writes a drive's size: in the largest
+// of "T", "G", "M" or "K" that divides it, and as plain bytes when none does.
+func formatSize(bytes int64) string {
+	size, unit := bytes, ""
+
+	for _, u := range []string{"K", "M", "G", "T"} {
+		if size%1024 != 0 {
+			break
+		}
+
+		size, unit = size/1024, u
+	}
+
+	return strconv.FormatInt(size, 10) + unit
+}
