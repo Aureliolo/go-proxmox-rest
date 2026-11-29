@@ -164,6 +164,27 @@ type vmState struct {
 	// agentResults holds each guest agent command's seeded result, keyed
 	// by command name. See VM.SetAgentResult and VM.FailAgentCommand.
 	agentResults map[string]json.RawMessage
+
+	// snapshots are the guest's snapshots, oldest first. See
+	// handlers_qemu_snapshot.go.
+	snapshots []*snapshotState
+
+	// unreported lists the guest in /cluster/resources as Proxmox does
+	// before its node has reported the guest's statistics. See
+	// VM.SetUnreported.
+	unreported bool
+}
+
+// snapshotState is one snapshot of a QEMU guest. cfg is the guest's
+// config when it was taken, stored like vmState.cfg.
+type snapshotState struct {
+	name     string
+	snaptime int64
+	cfg      map[string]string
+
+	// snapstate is "prepare" or "delete" for a snapshot whose task did
+	// not finish, as Proxmox marks one. See WithSnapshotState.
+	snapstate string
 }
 
 // poolState is one resource pool and its QEMU guest members, in the
@@ -203,6 +224,11 @@ type taskState struct {
 	// task has completed (instant mode never needs it, so it's set only
 	// long enough to let TaskController.Complete run it).
 	apply func() error
+
+	// undo frees the work a task makes visible before it ends, when Fail
+	// ends the task (see startTaskWithUndo). Like apply, it takes state.mu
+	// itself.
+	undo func()
 }
 
 // newClusterState builds an empty state; ClusterOptions populate it.

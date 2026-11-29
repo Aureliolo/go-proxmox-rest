@@ -130,16 +130,33 @@ func handleQemuConfig(w http.ResponseWriter, r *http.Request, n *nodeState) {
 
 	case http.MethodPut:
 		n.cs.mu.Lock()
-		applyConfigUpdate(vm.cfg, r.URL.Query())
+		query := r.URL.Query()
+
+		err := skippableLockError(vm, query)
+		if err == nil {
+			applyConfigUpdate(vm.cfg, query)
+		}
 		n.cs.mu.Unlock()
+
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error(), nil)
+			return
+		}
+
 		writeData(w, nil)
 
 	case http.MethodPost:
 		query := r.URL.Query()
 		upid := n.cs.startTask(r.Context(), n.name, "qmconfig", strconv.Itoa(vmid), func() error {
 			n.cs.mu.Lock()
+			defer n.cs.mu.Unlock()
+
+			if err := skippableLockError(vm, query); err != nil {
+				return err
+			}
+
 			applyConfigUpdate(vm.cfg, query)
-			n.cs.mu.Unlock()
+
 			return nil
 		})
 		writeData(w, upid)
@@ -213,6 +230,10 @@ func handleQemuResize(w http.ResponseWriter, r *http.Request, n *nodeState) {
 	upid := n.cs.startTask(r.Context(), n.name, "qmresize", strconv.Itoa(vmid), func() error {
 		n.cs.mu.Lock()
 		defer n.cs.mu.Unlock()
+
+		if err := skippableLockError(vm, query); err != nil {
+			return err
+		}
 
 		vm.cfg[disk] = setPropertySize(vm.cfg[disk], size)
 

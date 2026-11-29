@@ -119,6 +119,7 @@ fakeapi/
 ├── handlers_nodes.go    // /nodes, /nodes/{node}/status
 ├── handlers_qemu.go     // /nodes/{node}/qemu/{vmid}/{config,status,resize,unlink,move_disk}
 ├── handlers_qemu_lifecycle.go // /nodes/{node}/qemu/{vmid}[/clone,/cloudinit]: clone, delete
+├── handlers_qemu_snapshot.go // /nodes/{node}/qemu/{vmid}/snapshot[/{snapname}[/config]]
 ├── handlers_firewall.go // /nodes/{node}/qemu/{vmid}/firewall/{options,rules}
 ├── handlers_pools.go    // /pools
 ├── faults.go         // FailRequests: fail one route on purpose (§9.1)
@@ -201,6 +202,10 @@ func (n *Node) AddStorage(id, storageType string, opts ...StorageOption) *Storag
 // "fake VM" DTO.
 func (n *Node) AddVM(vmid int, cfg *qemu.Config, opts ...VMOption) *VM
 
+// VM returns the guest vmid on this node, one the code under test created
+// included, or nil.
+func (n *Node) VM(vmid int) *VM
+
 type VMOption func(*vmState)
 
 // WithStatus seeds the guest's initial run state (default
@@ -214,6 +219,17 @@ func WithStatus(s qemu.VMStatus) VMOption
 // Either is answered only while the guest runs with the agent enabled.
 func (v *VM) SetAgentResult(command string, result any) *VM
 func (v *VM) FailAgentCommand(command, class, desc string) *VM
+
+// AddSnapshot seeds a snapshot as the guest's newest and panics for a name
+// Proxmox refuses or one in use; WithSnapshotState marks one a dead task
+// left as "prepare" or "delete".
+func (v *VM) AddSnapshot(name string, cfg *qemu.Config, opts ...SnapshotOption) *VM
+func WithSnapshotState(state string) SnapshotOption
+
+// SetUnreported lists the guest in /cluster/resources as "unknown" with no
+// name, statistics or template flag, as Proxmox does before its node
+// reports them.
+func (v *VM) SetUnreported(unreported bool) *VM
 
 type StorageOption func(*storageState)
 
@@ -284,17 +300,20 @@ structure that could drift from what the client actually sends.
 |---|---|---|---|
 | `/access/ticket` | POST | root `Client.ensureSession` | issues a session the fake also validates on subsequent ticket-auth requests |
 | `/cluster/status` | GET | `cluster` | reflects seeded nodes + `FailNode`/quorum (§9) |
-| `/cluster/resources` | GET | `cluster` | synthesizes `node`/`storage`/`qemu` entries from state; `type` filter honored; `qemu` entries carry `template`, `tags` and `pool` |
+| `/cluster/resources` | GET | `cluster` | synthesizes `node`/`storage`/`qemu` entries from state; `type` filter honored; `qemu` entries carry `template`, `tags` and `pool`; `VM.SetUnreported` lists a guest as `unknown` with no name, statistics or template flag, as before its node reports it |
 | `/cluster/nextid` | GET | `cluster` | lowest free id from 100, or the `vmid` hint if free; a used hint is a 400 |
 | `/pools`, `/pools/?poolid=` | GET/POST/PUT/DELETE | `pools` | seed with `WithPool`; PUT adds/removes `vms`, refusing a member of another pool unless `allow-move` |
 | `/nodes` | GET | `nodes` | node list with online/offline `status` |
 | `/nodes/{node}/status` | GET | `nodes` | 404 semantics for an unknown node name; CPU model set with `Node.SetCPUModel` |
-| `/nodes/{node}/qemu/{vmid}/config` | GET/PUT/POST | `nodes/qemu` | PUT applies synchronously; POST goes through the task engine (§8) |
+| `/nodes/{node}/qemu/{vmid}/config` | GET/PUT/POST | `nodes/qemu` | PUT applies synchronously; POST goes through the task engine (§8). A guest that holds a lock refuses both, as check_lock does (PUT with a 500, POST as a failed task), unless `skiplock` is set |
 | `/nodes/{node}/qemu/{vmid}/status/current` | GET | `nodes/qemu` | |
 | `/nodes/{node}/qemu/{vmid}/status/{start,stop,reset,shutdown,reboot,suspend,resume}` | POST | `nodes/qemu` | flips `vmState.status`; always task-backed like real Proxmox |
-| `/nodes/{node}/qemu/{vmid}/resize` | PUT | `nodes/qemu` | rewrites the target disk's `size=` property |
-| `/nodes/{node}/qemu/{vmid}/clone` | POST | `nodes/qemu` | task; each disk becomes `vm-<newid>-disk-<n>` on the target storage, NICs get new MACs, `smbios1` a new UUID, joins `pool` |
-| `/nodes/{node}/qemu/{vmid}` | DELETE | `nodes/qemu` | task; refuses a running guest; removes the guest's own disks (`vm-`/`base-<vmid>-`) and pool membership, not volumes it merely references |
+| `/nodes/{node}/qemu/{vmid}/resize` | PUT | `nodes/qemu` | rewrites the target disk's `size=` property. The task fails for a guest that holds a lock, unless `skiplock` is set |
+| `/nodes/{node}/qemu/{vmid}/clone` | POST | `nodes/qemu` | task; each disk becomes `vm-<newid>-disk-<n>` on the target storage at its source volume's size, NICs get new MACs, `smbios1` a new UUID, joins `pool`; with `snapname` it copies that snapshot's config and drives; refuses a locked source |
+| `/nodes/{node}/qemu/{vmid}` | DELETE | `nodes/qemu` | task; refuses a running guest, and the task a locked one unless it is `suspended`; removes the guest's own disks (`vm-`/`base-<vmid>-`) and pool membership, not volumes it merely references |
+| `/nodes/{node}/qemu/{vmid}/snapshot` | GET/POST | `nodes/qemu` | lists the snapshots in no promised order, then `current`; POST refuses a name that is not a configuration ID (400), over 40 characters (400), `current` or `pending` (500), and is a task that fails for a template, a locked guest or a name in use, and otherwise the request takes the `snapshot` lock and copies the config as it is then, drives included, but not `lock`, `description` or the unused drives, as snapshot_prepare does. The snapshot is listed in the `prepare` state until the task ends, and a task a test fails removes it and the lock, as snapshot_create does. The fake does not freeze the guest during a snapshot. vmstate, parents and descriptions are not modeled |
+| `/nodes/{node}/qemu/{vmid}/snapshot/{snapname}/config` | GET | `nodes/qemu` | the snapshot's config with its `snaptime` and `snapstate` |
+| `/nodes/{node}/qemu/{vmid}/snapshot/{snapname}` | DELETE | `nodes/qemu` | task; fails on a missing snapshot, a template or a locked guest, force or not, and otherwise takes the `snapshot-delete` lock and marks the snapshot `delete`, which a task a test fails keeps, as snapshot_delete does. Rollback and the snapshot's config update are not modeled |
 | `/nodes/{node}/qemu/{vmid}/cloudinit` | PUT | `nodes/qemu` | only checks the guest exists; no drive contents are modeled |
 | `/nodes/{node}/qemu/{vmid}/firewall/options` | GET/PUT | `nodes/qemu/firewall` | |
 | `/nodes/{node}/qemu/{vmid}/firewall/rules[/{pos}]` | GET/POST/PUT/DELETE | `nodes/qemu/firewall` | POST inserts at position 0 and ignores `pos`, like pve-firewall; PUT `moveto` repositions; DELETE renumbers |
