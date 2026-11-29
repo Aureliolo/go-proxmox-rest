@@ -272,13 +272,17 @@ func handleQemuAction(w http.ResponseWriter, r *http.Request, n *nodeState) {
 		case "start":
 			vm.status = qemu.VMStatusRunning
 			vm.startedAt = time.Now()
+			vm.frozen = false
 		case "stop", "shutdown":
 			vm.status = qemu.VMStatusStopped
 			vm.startedAt = time.Time{}
+			vm.frozen = false
 		case "reboot", "reset":
 			if vm.status == qemu.VMStatusRunning {
 				vm.startedAt = time.Now()
 			}
+
+			vm.frozen = false
 		}
 		// suspend/resume: this repo's qemu.VMStatus only models
 		// stopped/running (no "paused"), so there's no additional state

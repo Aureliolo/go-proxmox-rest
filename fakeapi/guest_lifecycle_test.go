@@ -152,6 +152,71 @@ func TestQemuClone(t *testing.T) {
 	}
 }
 
+// A full clone copies each disk at its volume's size, as a drive attached
+// by its volume alone names no size.
+func TestQemuCloneVolumeSize(t *testing.T) {
+	cl := fakeapi.NewCluster(t, fakeapi.WithNodes("pve1"))
+	cl.Node("pve1").AddStorage("local-lvm", "lvmthin",
+		fakeapi.WithVolume(storage.Volume{VolID: "local-lvm:vm-100-disk-0", VMID: 100, Size: 2 << 30}),
+		fakeapi.WithVolume(storage.Volume{VolID: "local-lvm:vm-100-disk-1", VMID: 100, Size: 1500}))
+	cl.Node("pve1").AddVM(100, &qemu.Config{SCSI: map[int]qemu.Drive{
+		0: {File: "local-lvm:vm-100-disk-0"},
+		1: {File: "local-lvm:vm-100-disk-1"},
+	}})
+
+	c := cl.Client(t)
+	full := true
+
+	tk, err := c.Nodes("pve1").Qemu().Clone(context.Background(), 100, &qemu.CloneOptions{NewID: 101, Full: &full})
+	if err := waitTask(t, tk, err); err != nil {
+		t.Fatalf("clone: %v", err)
+	}
+
+	cfg, err := c.Nodes("pve1").Qemu().Config(context.Background(), 101, nil)
+	if err != nil {
+		t.Fatalf("config: %v", err)
+	}
+
+	if cfg.SCSI[0].File != "local-lvm:vm-101-disk-0" || cfg.SCSI[0].Size != "2G" {
+		t.Fatalf("clone drive should name the copy and its size: %+v", cfg.SCSI[0])
+	}
+
+	// A size that is not a whole number of kilobytes stays in bytes.
+	if cfg.SCSI[1].Size != "1500" {
+		t.Fatalf("a drive of 1500 bytes should say so, got %q", cfg.SCSI[1].Size)
+	}
+
+	vols, err := c.Nodes("pve1").Storage().Content("local-lvm").List(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("content: %v", err)
+	}
+
+	if i := slices.IndexFunc(vols, func(v storage.Volume) bool { return v.VolID == "local-lvm:vm-101-disk-0" }); i < 0 || vols[i].Size != 2<<30 {
+		t.Fatalf("clone volume should have its source's size: %+v", vols)
+	}
+}
+
+func TestQemuCloneLocked(t *testing.T) {
+	cl := fakeapi.NewCluster(t, fakeapi.WithNodes("pve1"))
+	seedTemplate(cl)
+
+	c := cl.Client(t)
+	ctx := context.Background()
+	vm := c.Nodes("pve1").Qemu()
+
+	if err := vm.UpdateConfig(ctx, 100, &qemu.Config{Lock: "rollback"}); err != nil {
+		t.Fatalf("lock: %v", err)
+	}
+
+	if _, err := vm.Clone(ctx, 100, &qemu.CloneOptions{NewID: 101}); !proxmox.IsUnexpected(err) || !strings.Contains(err.Error(), "VM is locked (rollback)") {
+		t.Fatalf("cloning a locked VM should be refused, got %v", err)
+	}
+
+	if _, err := vm.Config(ctx, 101, nil); err == nil {
+		t.Fatal("a refused clone should create no VM")
+	}
+}
+
 func TestQemuDelete(t *testing.T) {
 	cl := fakeapi.NewCluster(t, fakeapi.WithNodes("pve1"), fakeapi.WithPool("karpenter"))
 	seedTemplate(cl)
@@ -208,6 +273,224 @@ func TestQemuDelete(t *testing.T) {
 	}
 	if len(pool.Members) != 0 {
 		t.Fatalf("deleted VM should leave its pool: %+v", pool.Members)
+	}
+}
+
+func TestQemuSnapshots(t *testing.T) {
+	cl := fakeapi.NewCluster(t, fakeapi.WithNodes("pve1"))
+	cl.Node("pve1").AddStorage("local-lvm", "lvmthin",
+		fakeapi.WithVolume(storage.Volume{VolID: "local-lvm:vm-200-disk-0", VMID: 200}),
+		fakeapi.WithVolume(storage.Volume{VolID: "local-lvm:vm-200-disk-1", VMID: 200}))
+	cl.Node("pve1").AddVM(200, &qemu.Config{
+		Name: "db",
+		SCSI: map[int]qemu.Drive{
+			0: {File: "local-lvm:vm-200-disk-0", Size: "4G"},
+			1: {File: "local-lvm:vm-200-disk-1", Size: "8G"},
+		},
+	}).AddSnapshot("left", &qemu.Config{Name: "db"}, fakeapi.WithSnapshotState("delete"))
+
+	c := cl.Client(t)
+	ctx := context.Background()
+	vm := c.Nodes("pve1").Qemu()
+	snap := vm.Snapshot()
+	full := true
+
+	// Proxmox lists the snapshots in no set order, so the test sorts them.
+	names := func() []string {
+		t.Helper()
+
+		list, err := snap.List(ctx, 200)
+		if err != nil {
+			t.Fatalf("list: %v", err)
+		}
+
+		out := make([]string, len(list))
+		for i, s := range list {
+			out[i] = s.Name + "/" + s.SnapState
+		}
+
+		slices.Sort(out)
+
+		return out
+	}
+
+	tk, err := snap.Create(ctx, 200, &qemu.CreateSnapshotOptions{Snapname: "first"})
+	if err := waitTask(t, tk, err); err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+
+	if got := names(); !slices.Equal(got, []string{"current/", "first/", "left/delete"}) {
+		t.Fatalf("snapshots: %v", got)
+	}
+
+	rec, err := snap.GetConfig(ctx, 200, "first")
+	if err != nil {
+		t.Fatalf("snapshot config: %v", err)
+	}
+	if rec.SCSI[1].File != "local-lvm:vm-200-disk-1" || rec.SnapTime == 0 {
+		t.Fatalf("snapshot config should hold the drives and the time: %+v", rec)
+	}
+
+	if err := vm.UpdateConfig(ctx, 200, &qemu.Config{Lock: "backup"}); err != nil {
+		t.Fatalf("lock: %v", err)
+	}
+
+	tk, err = snap.Delete(ctx, 200, "first", true)
+	if err := waitTask(t, tk, err); err == nil || !strings.Contains(err.Error(), "VM is locked (backup)") {
+		t.Fatalf("a locked VM should fail the delete task, also with force, got %v", err)
+	}
+
+	if err := vm.UpdateConfig(ctx, 200, &qemu.Config{Delete: []string{"lock", "scsi1"}}); err != nil {
+		t.Fatalf("unlock and detach: %v", err)
+	}
+
+	// A full clone from the snapshot copies the drive the VM no longer has.
+	tk, err = vm.Clone(ctx, 200, &qemu.CloneOptions{NewID: 201, Snapname: "first", Full: &full, Storage: "local-lvm"})
+	if err := waitTask(t, tk, err); err != nil {
+		t.Fatalf("clone: %v", err)
+	}
+
+	cfg, err := vm.Config(ctx, 201, nil)
+	if err != nil {
+		t.Fatalf("clone config: %v", err)
+	}
+	if len(cfg.SCSI) != 2 || cfg.SCSI[1].Size != "8G" || !strings.HasPrefix(cfg.SCSI[1].File, "local-lvm:vm-201-disk-") {
+		t.Fatalf("clone should copy the snapshot's drives: %+v", cfg.SCSI)
+	}
+
+	if _, err := vm.Clone(ctx, 200, &qemu.CloneOptions{NewID: 202, Snapname: "none", Full: &full}); !proxmox.IsUnexpected(err) {
+		t.Fatalf("a clone from a missing snapshot should fail, got %v", err)
+	}
+
+	tk, err = snap.Delete(ctx, 200, "first", false)
+	if err := waitTask(t, tk, err); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+
+	if got := names(); !slices.Equal(got, []string{"current/", "left/delete"}) {
+		t.Fatalf("snapshots after the delete: %v", got)
+	}
+
+	if _, err := snap.GetConfig(ctx, 200, "first"); !proxmox.IsUnexpected(err) {
+		t.Fatalf("a deleted snapshot's config should be gone, got %v", err)
+	}
+}
+
+func TestQemuSnapshotCreateRefused(t *testing.T) {
+	cl := fakeapi.NewCluster(t, fakeapi.WithNodes("pve1"))
+	isTemplate := true
+	cl.Node("pve1").AddVM(200, &qemu.Config{Name: "db", Unused: map[int]string{0: "local-lvm:vm-200-disk-9"}})
+	cl.Node("pve1").AddVM(201, &qemu.Config{Name: "base", Template: &isTemplate})
+
+	vm := cl.Client(t).Nodes("pve1").Qemu()
+	snap := vm.Snapshot()
+	ctx := context.Background()
+
+	create := func(vmid int, name string) error {
+		tk, err := snap.Create(ctx, vmid, &qemu.CreateSnapshotOptions{Snapname: name})
+		if err != nil {
+			return err
+		}
+
+		return tk.Wait(ctx, &task.WaitOptions{Timeout: 5 * time.Second})
+	}
+
+	for _, name := range []string{"current", "pending", "Pending"} {
+		if err := create(200, name); !proxmox.IsUnexpected(err) || !strings.Contains(err.Error(), "reserved name") {
+			t.Fatalf("snapshot %q should be refused as reserved, got %v", name, err)
+		}
+	}
+
+	if err := create(200, "first"); err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+
+	if err := create(200, "first"); err == nil || !strings.Contains(err.Error(), "snapshot name 'first' already used") {
+		t.Fatalf("a name in use should fail the task, got %v", err)
+	}
+
+	if err := create(201, "first"); err == nil || !strings.Contains(err.Error(), "template") {
+		t.Fatalf("a template should fail the task, got %v", err)
+	}
+
+	if err := vm.UpdateConfig(ctx, 200, &qemu.Config{Lock: "backup"}); err != nil {
+		t.Fatalf("lock: %v", err)
+	}
+
+	if err := create(200, "second"); err == nil || !strings.Contains(err.Error(), "VM is locked (backup)") {
+		t.Fatalf("a locked guest should fail the task, got %v", err)
+	}
+
+	// A snapshot copies the config but not the unused drives.
+	if err := vm.UpdateConfig(ctx, 200, &qemu.Config{Delete: []string{"lock"}}); err != nil {
+		t.Fatalf("unlock: %v", err)
+	}
+
+	if err := create(200, "third"); err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+
+	rec, err := snap.GetConfig(ctx, 200, "third")
+	if err != nil {
+		t.Fatalf("snapshot config: %v", err)
+	}
+
+	if rec.Name != "db" || len(rec.Unused) != 0 {
+		t.Fatalf("a snapshot should keep the config but not the unused drives: %+v", rec)
+	}
+}
+
+// A snapshot holds its guest's lock while the task runs.
+func TestQemuSnapshotHoldsLock(t *testing.T) {
+	cl := fakeapi.NewCluster(t, fakeapi.WithNodes("pve1"), fakeapi.WithManualTasks())
+	cl.Node("pve1").AddVM(200, &qemu.Config{Name: "db"})
+
+	c := cl.Client(t).Nodes("pve1").Qemu()
+	ctx := context.Background()
+
+	tk, err := c.Snapshot().Create(ctx, 200, &qemu.CreateSnapshotOptions{Snapname: "first"})
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+
+	if cfg, err := c.Config(ctx, 200, nil); err != nil || cfg.Lock != "snapshot" {
+		t.Fatalf("the guest should be locked while the snapshot runs: %+v, %v", cfg, err)
+	}
+
+	if _, err := c.Snapshot().Create(ctx, 200, &qemu.CreateSnapshotOptions{Snapname: "second"}); err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+
+	cl.Tasks().Complete(tk.UPID())
+
+	if cfg, err := c.Config(ctx, 200, nil); err != nil || cfg.Lock != "" {
+		t.Fatalf("the guest should be unlocked when the snapshot ends: %+v, %v", cfg, err)
+	}
+}
+
+func TestNodeVM(t *testing.T) {
+	cl := fakeapi.NewCluster(t, fakeapi.WithNodes("pve1"))
+	seedTemplate(cl)
+
+	c := cl.Client(t)
+	ctx := context.Background()
+	full := true
+
+	tk, err := c.Nodes("pve1").Qemu().Clone(ctx, 100, &qemu.CloneOptions{NewID: 101, Full: &full})
+	if err := waitTask(t, tk, err); err != nil {
+		t.Fatalf("clone: %v", err)
+	}
+
+	if cl.Node("pve1").VM(102) != nil {
+		t.Fatal("a guest that does not exist should be nil")
+	}
+
+	// A guest the caller created can be seeded like a seeded one.
+	cl.Node("pve1").VM(101).AddSnapshot("first", &qemu.Config{Name: "copy"})
+
+	list, err := c.Nodes("pve1").Qemu().Snapshot().List(ctx, 101)
+	if err != nil || len(list) != 2 || list[0].Name != "first" {
+		t.Fatalf("the seeded snapshot should be listed, got %+v, %v", list, err)
 	}
 }
 

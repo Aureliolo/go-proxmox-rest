@@ -19,7 +19,10 @@ package fakeapi
 import (
 	"context"
 	"errors"
+	"fmt"
+	"maps"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 )
 
@@ -34,6 +37,13 @@ type fault struct {
 	// failTask makes the request succeed but its task end in error, with
 	// the task's mutation still applied. See AsFailedTask.
 	failTask bool
+
+	// status is the HTTP status the fault answers with. See
+	// WithFaultStatus.
+	status int
+
+	// delay holds the answer to a matching request. See AsDelay.
+	delay func(ctx context.Context)
 }
 
 // FaultOption configures a fault registered via Cluster.FailRequests.
@@ -43,6 +53,31 @@ type FaultOption func(*fault)
 // the default "fakeapi: injected fault".
 func WithFaultMessage(message string) FaultOption {
 	return func(f *fault) { f.message = message }
+}
+
+// WithFaultStatus sets the HTTP status the fault answers with, in place of
+// the default 500: a 403 for a permission Proxmox checks, say. It panics on
+// a status outside 400 to 599, which no failed request answers with.
+func WithFaultStatus(status int) FaultOption {
+	if status < 400 || status > 599 {
+		panic(fmt.Sprintf("fakeapi: WithFaultStatus(%d) is not an error status", status))
+	}
+
+	return func(f *fault) { f.status = status }
+}
+
+// AsDelay makes a matching request take effect at once and its answer wait
+// in wait, as with Proxmox, which applies a request whose client has given
+// up waiting and only loses the answer. wait gets the request's context, so
+// it can block until the client gives up, which models an answer that never
+// comes. The fault fails nothing, so the other options do not apply. It
+// panics on a nil wait.
+func AsDelay(wait func(ctx context.Context)) FaultOption {
+	if wait == nil {
+		panic("fakeapi: AsDelay needs a wait function")
+	}
+
+	return func(f *fault) { f.delay = wait }
 }
 
 // AsFailedTask makes a fault on a task-backed route answer normally with a
@@ -58,11 +93,13 @@ func AsFailedTask() FaultOption {
 // route is a method and a path pattern exactly as this fake routes it,
 // e.g. "POST /nodes/{node}/qemu/{vmid}/clone" or
 // "PUT /nodes/{node}/qemu/{vmid}/config": it matches that route for every
-// node and guest. By default a matching request gets a Proxmox-shaped 500
+// node and guest. A guest agent command, such as
+// "POST /nodes/{node}/qemu/{vmid}/agent/ping", can also be named on its
+// own, and that fault wins over one on the route all commands share. By default a matching request gets a Proxmox-shaped 500
 // and changes nothing; AsFailedTask changes that. Registering a route
 // again replaces its fault.
 func (cl *Cluster) FailRequests(route string, opts ...FaultOption) {
-	f := &fault{message: "fakeapi: injected fault"}
+	f := &fault{message: "fakeapi: injected fault", status: faultStatus}
 	for _, opt := range opts {
 		opt(f)
 	}
@@ -98,15 +135,32 @@ func withFaults(state *clusterState, pattern string, next http.HandlerFunc) http
 	return func(w http.ResponseWriter, r *http.Request) {
 		state.mu.Lock()
 		f := state.faults[r.Method+" "+path]
+		if command := r.PathValue("command"); command != "" {
+			// A guest agent command's own route wins over the shared one.
+			if own := state.faults[r.Method+" "+strings.ReplaceAll(path, "{command}", command)]; own != nil {
+				f = own
+			}
+		}
 		state.mu.Unlock()
 
 		switch {
 		case f == nil:
 			next(w, r)
+		case f.delay != nil:
+			rec := httptest.NewRecorder()
+			next(rec, r)
+
+			if f.delay(r.Context()); r.Context().Err() != nil {
+				return
+			}
+
+			maps.Copy(w.Header(), rec.Header())
+			w.WriteHeader(rec.Code)
+			_, _ = w.Write(rec.Body.Bytes())
 		case f.failTask:
 			next(w, r.WithContext(context.WithValue(r.Context(), faultKey{}, f)))
 		default:
-			writeError(w, faultStatus, f.message, nil)
+			writeError(w, f.status, f.message, nil)
 		}
 	}
 }

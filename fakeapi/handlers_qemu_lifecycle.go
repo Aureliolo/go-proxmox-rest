@@ -110,13 +110,50 @@ func cloneUUID(vmid int) string {
 	return fmt.Sprintf("00000000-0000-4000-8000-%012d", vmid)
 }
 
+// cloneSize returns the drive value newValue of a clone of disk vol, whose
+// drive value is value, and the size of the copy. Like Proxmox, the copy
+// has its source volume's size, whatever the drive's size says, and its
+// drive says that size. A volume node n does not hold keeps the drive's
+// size.
+func cloneSize(n *nodeState, vol, value, newValue string) (string, int64) {
+	store, _, _ := strings.Cut(vol, ":")
+	if st := n.storages[store]; st != nil {
+		if i := findVolume(st, vol); i >= 0 && st.content[i].Size > 0 {
+			return setPropertySize(newValue, formatSize(st.content[i].Size)), st.content[i].Size
+		}
+	}
+
+	return newValue, sizeToBytes(diskProperty(value, "size"))
+}
+
+// cloneSource returns a copy of the config a clone of src copies: its own
+// or, with snapname, that snapshot's, drives included. A locked src is
+// refused. Called with state.mu held.
+func cloneSource(src *vmState, snapname string) (map[string]string, error) {
+	if lock := src.cfg["lock"]; lock != "" {
+		return nil, fmt.Errorf("VM is locked (%s)", lock)
+	}
+
+	if snapname == "" {
+		return cloneStringMap(src.cfg), nil
+	}
+
+	s := findSnapshot(src, snapname)
+	if s == nil {
+		return nil, fmt.Errorf("snapshot '%s' does not exist", snapname)
+	}
+
+	return cloneStringMap(s.cfg), nil
+}
+
 // handleQemuClone backs POST /nodes/{node}/qemu/{vmid}/clone — Clone. A
 // clone is a task: the new guest appears once it completes. Each source
 // disk becomes a new "vm-<newid>-disk-<n>" volume on the target storage
-// (or the source disk's own storage), a native cloud-init drive a new
-// "vm-<newid>-cloudinit" one, network devices get new MAC
-// addresses and smbios1 a new UUID, and the guest joins pool if given.
-// Linked clones are not distinguished from full ones.
+// (or the source disk's own storage) at its source volume's size, a native
+// cloud-init drive a new "vm-<newid>-cloudinit" one, network devices get new
+// MAC addresses and smbios1 a new UUID, and the guest joins pool if given.
+// Linked clones are not distinguished from full ones. A locked source is
+// refused with "VM is locked (<lock>)".
 func handleQemuClone(w http.ResponseWriter, r *http.Request, n *nodeState) {
 	vmid, ok := pathVMID(w, r)
 	if !ok {
@@ -171,8 +208,14 @@ func handleQemuClone(w http.ResponseWriter, r *http.Request, n *nodeState) {
 		return
 	}
 
-	srcCfg := cloneStringMap(src.cfg)
+	// Proxmox checks the source's lock before it starts the task.
+	srcCfg, err := cloneSource(src, q.Get("snapname"))
 	cs.mu.Unlock()
+
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error(), nil)
+		return
+	}
 
 	name := q.Get("name")
 	description, hasDescription := q["description"]
@@ -223,16 +266,18 @@ func handleQemuClone(w http.ResponseWriter, r *http.Request, n *nodeState) {
 					disk++
 				}
 
+				_, opts, _ := strings.Cut(v, ",")
+
+				var size int64
+				cfg[k], size = cloneSize(n, vol, v, strings.TrimSuffix(newVol+","+opts, ","))
+
 				st.content = append(st.content, storage.Volume{
 					VolID:  newVol,
 					VMID:   newID,
 					Format: "raw",
-					Size:   sizeToBytes(diskProperty(v, "size")),
+					Size:   size,
 					CTime:  time.Now().Unix(),
 				})
-
-				_, opts, _ := strings.Cut(v, ",")
-				cfg[k] = strings.TrimSuffix(newVol+","+opts, ",")
 
 			case netKeyPattern.MatchString(k):
 				idx, _ := strconv.Atoi(strings.TrimPrefix(k, "net"))

@@ -173,24 +173,32 @@ func storageResource(node string, st *storageState) cluster.Resource {
 	}
 }
 
-// qemuResource renders vm's cluster/resources entry. Called with state.mu
-// held.
+// qemuResource renders vm's cluster/resources entry. An unreported guest is
+// listed as "unknown" without the name, statistics and template flag its
+// node reports, but still with the lock, tags and pool the cluster knows.
+// Called with state.mu held.
 func qemuResource(state *clusterState, node string, vm *vmState) cluster.Resource {
 	res := cluster.Resource{
 		ID:     "qemu/" + strconv.Itoa(vm.vmid),
 		Type:   "qemu",
 		Node:   node,
 		VMID:   vm.vmid,
-		Name:   vm.cfg["name"],
-		Status: string(vm.status),
-		MaxCPU: parseIntDefault(vm.cfg["cores"], 1),
-		MaxMem: memoryMBToBytes(parseIntDefault(vm.cfg["memory"], 512)),
-		Uptime: int(guestUptime(vm.status == "running", vm.startedAt).Seconds()),
+		Status: "unknown",
 	}
 
-	if vm.cfg["template"] == "1" {
-		res.Template = 1
+	if !vm.unreported {
+		res.Name = vm.cfg["name"]
+		res.Status = string(vm.status)
+		res.MaxCPU = parseIntDefault(vm.cfg["cores"], 1)
+		res.MaxMem = memoryMBToBytes(parseIntDefault(vm.cfg["memory"], 512))
+		res.Uptime = int(guestUptime(vm.status == "running", vm.startedAt).Seconds())
+
+		if vm.cfg["template"] == "1" {
+			res.Template = 1
+		}
 	}
+
+	res.Lock = vm.cfg["lock"]
 
 	if tags := vm.cfg["tags"]; tags != "" {
 		res.Tags = strings.FieldsFunc(tags, func(r rune) bool { return r == ';' || r == ',' || r == ' ' })

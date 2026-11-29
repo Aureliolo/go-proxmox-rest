@@ -119,6 +119,7 @@ fakeapi/
 ├── handlers_nodes.go    // /nodes, /nodes/{node}/status
 ├── handlers_qemu.go     // /nodes/{node}/qemu/{vmid}/{config,status,resize,unlink,move_disk}
 ├── handlers_qemu_lifecycle.go // /nodes/{node}/qemu/{vmid}[/clone,/cloudinit]: clone, delete
+├── handlers_qemu_snapshot.go // /nodes/{node}/qemu/{vmid}/snapshot[/{snapname}[/config]]
 ├── handlers_firewall.go // /nodes/{node}/qemu/{vmid}/firewall/{options,rules}
 ├── handlers_pools.go    // /pools
 ├── faults.go         // FailRequests: fail one route on purpose (§9.1)
@@ -201,6 +202,10 @@ func (n *Node) AddStorage(id, storageType string, opts ...StorageOption) *Storag
 // "fake VM" DTO.
 func (n *Node) AddVM(vmid int, cfg *qemu.Config, opts ...VMOption) *VM
 
+// VM returns the guest vmid on this node, one the code under test created
+// included, or nil.
+func (n *Node) VM(vmid int) *VM
+
 type VMOption func(*vmState)
 
 // WithStatus seeds the guest's initial run state (default
@@ -214,6 +219,16 @@ func WithStatus(s qemu.VMStatus) VMOption
 // Either is answered only while the guest runs with the agent enabled.
 func (v *VM) SetAgentResult(command string, result any) *VM
 func (v *VM) FailAgentCommand(command, class, desc string) *VM
+
+// AddSnapshot seeds a snapshot as the guest's newest; WithSnapshotState
+// marks one a dead task left as "prepare" or "delete".
+func (v *VM) AddSnapshot(name string, cfg *qemu.Config, opts ...SnapshotOption) *VM
+func WithSnapshotState(state string) SnapshotOption
+
+// SetUnreported lists the guest in /cluster/resources as "unknown" with no
+// name, statistics or template flag, as Proxmox does before its node
+// reports them.
+func (v *VM) SetUnreported(unreported bool) *VM
 
 type StorageOption func(*storageState)
 
@@ -284,7 +299,7 @@ structure that could drift from what the client actually sends.
 |---|---|---|---|
 | `/access/ticket` | POST | root `Client.ensureSession` | issues a session the fake also validates on subsequent ticket-auth requests |
 | `/cluster/status` | GET | `cluster` | reflects seeded nodes + `FailNode`/quorum (§9) |
-| `/cluster/resources` | GET | `cluster` | synthesizes `node`/`storage`/`qemu` entries from state; `type` filter honored; `qemu` entries carry `template`, `tags` and `pool` |
+| `/cluster/resources` | GET | `cluster` | synthesizes `node`/`storage`/`qemu` entries from state; `type` filter honored; `qemu` entries carry `template`, `lock`, `tags` and `pool`; `VM.SetUnreported` lists a guest as `unknown` with no name, statistics or template flag, as before its node reports it |
 | `/cluster/nextid` | GET | `cluster` | lowest free id from 100, or the `vmid` hint if free; a used hint is a 400 |
 | `/pools`, `/pools/?poolid=` | GET/POST/PUT/DELETE | `pools` | seed with `WithPool`; PUT adds/removes `vms`, refusing a member of another pool unless `allow-move` |
 | `/nodes` | GET | `nodes` | node list with online/offline `status` |
@@ -293,12 +308,15 @@ structure that could drift from what the client actually sends.
 | `/nodes/{node}/qemu/{vmid}/status/current` | GET | `nodes/qemu` | |
 | `/nodes/{node}/qemu/{vmid}/status/{start,stop,reset,shutdown,reboot,suspend,resume}` | POST | `nodes/qemu` | flips `vmState.status`; always task-backed like real Proxmox |
 | `/nodes/{node}/qemu/{vmid}/resize` | PUT | `nodes/qemu` | rewrites the target disk's `size=` property |
-| `/nodes/{node}/qemu/{vmid}/clone` | POST | `nodes/qemu` | task; each disk becomes `vm-<newid>-disk-<n>` on the target storage, NICs get new MACs, `smbios1` a new UUID, joins `pool` |
+| `/nodes/{node}/qemu/{vmid}/clone` | POST | `nodes/qemu` | task; each disk becomes `vm-<newid>-disk-<n>` on the target storage at its source volume's size, NICs get new MACs, `smbios1` a new UUID, joins `pool`; with `snapname` it copies that snapshot's config and drives; refuses a locked source |
 | `/nodes/{node}/qemu/{vmid}` | DELETE | `nodes/qemu` | task; refuses a running guest; removes the guest's own disks (`vm-`/`base-<vmid>-`) and pool membership, not volumes it merely references |
+| `/nodes/{node}/qemu/{vmid}/snapshot` | GET/POST | `nodes/qemu` | lists the snapshots in the order they were taken, then `current`; POST refuses the names `current` and `pending`, and is a task that fails for a template, a locked guest or a name in use, and otherwise holds the `snapshot` lock while it copies the config, drives included, but not `lock`, `description` or the unused drives; seed one with `VM.AddSnapshot`. vmstate, parents and descriptions are not modeled |
+| `/nodes/{node}/qemu/{vmid}/snapshot/{snapname}/config` | GET | `nodes/qemu` | the snapshot's config with its `snaptime` and `snapstate` |
+| `/nodes/{node}/qemu/{vmid}/snapshot/{snapname}` | DELETE | `nodes/qemu` | task; fails on a missing snapshot or a locked guest, force or not. Rollback and the snapshot's config update are not modeled |
 | `/nodes/{node}/qemu/{vmid}/cloudinit` | PUT | `nodes/qemu` | only checks the guest exists; no drive contents are modeled |
 | `/nodes/{node}/qemu/{vmid}/firewall/options` | GET/PUT | `nodes/qemu/firewall` | |
 | `/nodes/{node}/qemu/{vmid}/firewall/rules[/{pos}]` | GET/POST/PUT/DELETE | `nodes/qemu/firewall` | POST inserts at position 0 and ignores `pos`, like pve-firewall; PUT `moveto` repositions; DELETE renumbers |
-| `/nodes/{node}/qemu/{vmid}/agent/{command}` | GET/POST | `nodes/qemu/agent` | the generic commands only (ping, info, get-*, fsfreeze-*, fstrim, suspend-*, shutdown), each on its own verb; answers what `VM.SetAgentResult`/`FailAgentCommand` seeded, a guest error with HTTP 200 like Proxmox; 500 for a stopped guest, no `agent` enabled, or an unseeded command. Exec, file and set-user-password are not modeled |
+| `/nodes/{node}/qemu/{vmid}/agent/{command}` | GET/POST | `nodes/qemu/agent` | the generic commands only (ping, info, get-*, fsfreeze-*, fstrim, suspend-*, shutdown), each on its own verb; answers what `VM.SetAgentResult`/`FailAgentCommand` seeded, a guest error with HTTP 200 like Proxmox; the fsfreeze commands keep the guest's freeze state and answer it unless seeded, and while frozen every command but status, thaw, info and ping answers a `CommandNotFound` guest error like qemu-ga, and starting, stopping or resetting the guest thaws it; 500 for a stopped guest, no `agent` enabled, or an unseeded command. Exec, file and set-user-password are not modeled |
 | `/nodes/{node}/qemu/{vmid}/unlink` | PUT | `nodes/qemu` | moves the given keys to `unusedN`, mirroring real Proxmox's default unlink behavior |
 | `/nodes/{node}/qemu/{vmid}/move_disk` | POST | `nodes/qemu` | reassigns a volume's storage/vmid in state |
 | `/nodes/{node}/storage` | GET | `nodes/storage` | `content` filter honored against `WithContentTypes`; a storage seeded without it accepts every type |
@@ -429,8 +447,16 @@ cluster.ClearFaults()
 A fault matches the route alone, never "the n-th call": a test that fails
 the third `GET .../config` would break whenever the caller's read count
 changes, without its behavior changing. `WithFaultMessage` sets the error
-text. `Cluster.Client` retries a failed request with millisecond waits, so
-faults don't slow a test down.
+text and `WithFaultStatus` the HTTP status, which must be 400 to 599. `AsDelay(wait)` fails nothing:
+it handles each matching request at once and holds the answer in `wait`, as
+Proxmox applies a request whose client gave up waiting and only loses the
+answer. A test can act while a call is in flight, or let an answer never
+come. A guest agent command also matches a fault on its own route, such as
+`POST /nodes/{node}/qemu/{vmid}/agent/fsfreeze-thaw`, and that fault wins
+over one on the route `POST /nodes/{node}/qemu/{vmid}/agent/{command}` all
+of them share.
+`Cluster.Client` retries a failed request with millisecond waits, so faults
+don't slow a test down.
 
 ## 10. Error responses & the `Is*` predicates
 
