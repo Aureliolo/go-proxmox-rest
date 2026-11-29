@@ -132,3 +132,117 @@ func TestFailAgentCommand(t *testing.T) {
 		t.Errorf("GuestError = %+v, want GenericError: Permission denied", guestErr)
 	}
 }
+
+func TestAgentFreezeState(t *testing.T) {
+	cl := fakeapi.NewCluster(t, fakeapi.WithNodes("pve1"))
+
+	enabled := true
+	cl.Node("pve1").AddVM(100, &qemu.Config{Agent: &qemu.Agent{Enabled: &enabled}}, fakeapi.WithStatus(qemu.VMStatusRunning)).
+		ModelAgentFreeze(true).
+		SetAgentResult("get-time", 1700000000).
+		SetAgentResult("ping", struct{}{})
+
+	c := cl.Client(t).Nodes("pve1").Qemu()
+	ag := c.Agent()
+	ctx := t.Context()
+
+	if n, err := ag.FSFreezeFreeze(ctx, 100); err != nil || n != 1 {
+		t.Fatalf("FSFreezeFreeze() = %d, %v, want 1 frozen filesystem", n, err)
+	}
+
+	if s, err := ag.FSFreezeStatus(ctx, 100); err != nil || s != agent.FSFreezeStateFrozen {
+		t.Fatalf("FSFreezeStatus() = %q, %v, want frozen", s, err)
+	}
+
+	// qemu-ga disables every command but status, thaw, info and ping while
+	// frozen, a second freeze included.
+	for name, call := range map[string]func() error{
+		"get-time":        func() error { _, err := ag.GetTime(ctx, 100); return err },
+		"fsfreeze-freeze": func() error { _, err := ag.FSFreezeFreeze(ctx, 100); return err },
+	} {
+		var guestErr *agent.GuestError
+		if err := call(); !errors.As(err, &guestErr) || guestErr.Class != "CommandNotFound" || !strings.Contains(guestErr.Desc, "frozen state") {
+			t.Fatalf("%s while frozen: error = %v, want a CommandNotFound guest error", name, err)
+		}
+	}
+
+	if err := ag.Ping(ctx, 100); err != nil {
+		t.Fatalf("Ping() should run while frozen, got %v", err)
+	}
+
+	if n, err := ag.FSFreezeThaw(ctx, 100); err != nil || n != 1 {
+		t.Fatalf("FSFreezeThaw() = %d, %v, want 1 thawed filesystem", n, err)
+	}
+
+	if n, err := ag.FSFreezeThaw(ctx, 100); err != nil || n != 0 {
+		t.Fatalf("FSFreezeThaw() on a thawed guest = %d, %v, want 0", n, err)
+	}
+
+	if got, err := ag.GetTime(ctx, 100); err != nil || got != 1700000000 {
+		t.Fatalf("GetTime() after the thaw = %d, %v", got, err)
+	}
+
+	// A guest that stops and starts runs a fresh agent, which is thawed.
+	if n, err := ag.FSFreezeFreeze(ctx, 100); err != nil || n != 1 {
+		t.Fatalf("FSFreezeFreeze() = %d, %v, want 1 frozen filesystem", n, err)
+	}
+
+	tk, err := c.Stop(ctx, 100, nil)
+	if err := waitTask(t, tk, err); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+
+	tk, err = c.Start(ctx, 100, nil)
+	if err := waitTask(t, tk, err); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	if s, err := ag.FSFreezeStatus(ctx, 100); err != nil || s != agent.FSFreezeStateThawed {
+		t.Fatalf("FSFreezeStatus() after a restart = %q, %v, want thawed", s, err)
+	}
+}
+
+// A guest without ModelAgentFreeze answers only what is seeded, and a freeze
+// it was seeded to accept blocks nothing.
+func TestAgentFreezeOptIn(t *testing.T) {
+	cl := fakeapi.NewCluster(t, fakeapi.WithNodes("pve1"))
+
+	enabled := true
+	cl.Node("pve1").AddVM(100, &qemu.Config{Agent: &qemu.Agent{Enabled: &enabled}}, fakeapi.WithStatus(qemu.VMStatusRunning)).
+		SetAgentResult("fsfreeze-freeze", 1).
+		SetAgentResult("get-time", 1700000000)
+
+	ag := cl.Client(t).Nodes("pve1").Qemu().Agent()
+	ctx := t.Context()
+
+	if _, err := ag.FSFreezeStatus(ctx, 100); !proxmox.IsUnexpected(err) || !strings.Contains(err.Error(), "no agent result seeded") {
+		t.Fatalf("an unseeded freeze command should fail as before, got %v", err)
+	}
+
+	if n, err := ag.FSFreezeFreeze(ctx, 100); err != nil || n != 1 {
+		t.Fatalf("FSFreezeFreeze() = %d, %v, want the seeded 1", n, err)
+	}
+
+	if got, err := ag.GetTime(ctx, 100); err != nil || got != 1700000000 {
+		t.Fatalf("a freeze should not block a seeded command, got %d, %v", got, err)
+	}
+}
+
+func TestFailAgentCommandKeepsThawed(t *testing.T) {
+	cl := fakeapi.NewCluster(t, fakeapi.WithNodes("pve1"))
+
+	enabled := true
+	cl.Node("pve1").AddVM(100, &qemu.Config{Agent: &qemu.Agent{Enabled: &enabled}}, fakeapi.WithStatus(qemu.VMStatusRunning)).
+		ModelAgentFreeze(true).
+		FailAgentCommand("fsfreeze-freeze", "GenericError", "Permission denied")
+
+	ag := cl.Client(t).Nodes("pve1").Qemu().Agent()
+
+	if _, err := ag.FSFreezeFreeze(t.Context(), 100); err == nil {
+		t.Fatal("FSFreezeFreeze() should fail as seeded")
+	}
+
+	if s, err := ag.FSFreezeStatus(t.Context(), 100); err != nil || s != agent.FSFreezeStateThawed {
+		t.Fatalf("a failed freeze should leave the guest thawed, got %q, %v", s, err)
+	}
+}
