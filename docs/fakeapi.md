@@ -215,6 +215,11 @@ func WithStatus(s qemu.VMStatus) VMOption
 func (v *VM) SetAgentResult(command string, result any) *VM
 func (v *VM) FailAgentCommand(command, class, desc string) *VM
 
+// SetUnreported lists the guest in /cluster/resources as "unknown" with no
+// name, statistics or template flag, as Proxmox does before its node
+// reports them.
+func (v *VM) SetUnreported(unreported bool) *VM
+
 type StorageOption func(*storageState)
 
 // WithVolume seeds an existing volume in the storage's content list —
@@ -284,7 +289,7 @@ structure that could drift from what the client actually sends.
 |---|---|---|---|
 | `/access/ticket` | POST | root `Client.ensureSession` | issues a session the fake also validates on subsequent ticket-auth requests |
 | `/cluster/status` | GET | `cluster` | reflects seeded nodes + `FailNode`/quorum (§9) |
-| `/cluster/resources` | GET | `cluster` | synthesizes `node`/`storage`/`qemu` entries from state; `type` filter honored; `qemu` entries carry `template`, `tags` and `pool` |
+| `/cluster/resources` | GET | `cluster` | synthesizes `node`/`storage`/`qemu` entries from state; `type` filter honored; `qemu` entries carry `template`, `tags` and `pool`; `VM.SetUnreported` lists a guest as `unknown` with no name, statistics or template flag, as before its node reports it |
 | `/cluster/nextid` | GET | `cluster` | lowest free id from 100, or the `vmid` hint if free; a used hint is a 400 |
 | `/pools`, `/pools/?poolid=` | GET/POST/PUT/DELETE | `pools` | seed with `WithPool`; PUT adds/removes `vms`, refusing a member of another pool unless `allow-move` |
 | `/nodes` | GET | `nodes` | node list with online/offline `status` |

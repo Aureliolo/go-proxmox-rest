@@ -206,6 +206,19 @@ func (v *VM) FailAgentCommand(command, class, desc string) *VM {
 	return v.SetAgentResult(command, map[string]agentError{"error": {Class: class, Desc: desc}})
 }
 
+// SetUnreported makes /cluster/resources list the guest with status
+// "unknown" and no name or statistics, as Proxmox does while the guest's
+// node has not reported them, after a restart of its services, say. The
+// guest itself runs on unchanged.
+func (v *VM) SetUnreported(unreported bool) *VM {
+	v.state.mu.Lock()
+	defer v.state.mu.Unlock()
+
+	v.vm.unreported = unreported
+
+	return v
+}
+
 // Container is the seeding/mutation handle for one LXC container,
 // returned by Node.AddContainer.
 type Container struct {

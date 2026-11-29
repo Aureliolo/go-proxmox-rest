@@ -164,6 +164,11 @@ type vmState struct {
 	// agentResults holds each guest agent command's seeded result, keyed
 	// by command name. See VM.SetAgentResult and VM.FailAgentCommand.
 	agentResults map[string]json.RawMessage
+
+	// unreported lists the guest in /cluster/resources as Proxmox does
+	// before its node has reported the guest's statistics. See
+	// VM.SetUnreported.
+	unreported bool
 }
 
 // poolState is one resource pool and its QEMU guest members, in the
