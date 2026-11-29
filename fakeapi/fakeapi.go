@@ -242,10 +242,12 @@ func NewCluster(t testing.TB, opts ...ClusterOption) *Cluster {
 	return cl
 }
 
-// Close shuts down the underlying httptest.Server. Safe to call more than
+// Close shuts down the underlying httptest.Server, after ending the
+// requests Cluster.HoldRequests holds. Safe to call more than
 // once. Not needed when NewCluster was given a non-nil testing.TB, which
 // registers this via t.Cleanup already.
 func (cl *Cluster) Close() {
+	cl.state.closeServer.Do(func() { close(cl.state.closing) })
 	cl.server.Close()
 }
 

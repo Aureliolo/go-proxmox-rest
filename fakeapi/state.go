@@ -51,6 +51,11 @@ type clusterState struct {
 	taskSeq  int64
 	manual   bool
 
+	// closing is closed, once, when the cluster closes, which also ends a
+	// held request.
+	closing     chan struct{}
+	closeServer sync.Once
+
 	// haGroupsMigrated makes GET /cluster/ha/groups behave the way a real
 	// Proxmox cluster does once its HA groups have been migrated to HA
 	// rules: a 500 whose message is "cannot index groups: ha groups have
@@ -164,6 +169,11 @@ type vmState struct {
 	// agentResults holds each guest agent command's seeded result, keyed
 	// by command name. See VM.SetAgentResult and VM.FailAgentCommand.
 	agentResults map[string]json.RawMessage
+
+	// freezeModel and frozen are the opt-in freeze state of the guest's
+	// filesystems. See VM.ModelAgentFreeze and handleQemuAgent.
+	freezeModel bool
+	frozen      bool
 }
 
 // poolState is one resource pool and its QEMU guest members, in the
@@ -208,6 +218,7 @@ type taskState struct {
 // newClusterState builds an empty state; ClusterOptions populate it.
 func newClusterState() *clusterState {
 	return &clusterState{
+		closing:  make(chan struct{}),
 		name:     "fakeapi",
 		nodes:    map[string]*nodeState{},
 		haGroups: map[string]*haGroupState{},

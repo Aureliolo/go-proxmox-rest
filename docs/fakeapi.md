@@ -215,6 +215,11 @@ func WithStatus(s qemu.VMStatus) VMOption
 func (v *VM) SetAgentResult(command string, result any) *VM
 func (v *VM) FailAgentCommand(command, class, desc string) *VM
 
+// ModelAgentFreeze makes the guest keep the freeze state of its filesystems:
+// the fsfreeze commands answer it unless seeded, and while frozen the agent
+// refuses every command but status, thaw, info and ping.
+func (v *VM) ModelAgentFreeze(on bool) *VM
+
 type StorageOption func(*storageState)
 
 // WithVolume seeds an existing volume in the storage's content list —
@@ -298,7 +303,7 @@ structure that could drift from what the client actually sends.
 | `/nodes/{node}/qemu/{vmid}/cloudinit` | PUT | `nodes/qemu` | only checks the guest exists; no drive contents are modeled |
 | `/nodes/{node}/qemu/{vmid}/firewall/options` | GET/PUT | `nodes/qemu/firewall` | |
 | `/nodes/{node}/qemu/{vmid}/firewall/rules[/{pos}]` | GET/POST/PUT/DELETE | `nodes/qemu/firewall` | POST inserts at position 0 and ignores `pos`, like pve-firewall; PUT `moveto` repositions; DELETE renumbers |
-| `/nodes/{node}/qemu/{vmid}/agent/{command}` | GET/POST | `nodes/qemu/agent` | the generic commands only (ping, info, get-*, fsfreeze-*, fstrim, suspend-*, shutdown), each on its own verb; answers what `VM.SetAgentResult`/`FailAgentCommand` seeded, a guest error with HTTP 200 like Proxmox; 500 for a stopped guest, no `agent` enabled, or an unseeded command. Exec, file and set-user-password are not modeled |
+| `/nodes/{node}/qemu/{vmid}/agent/{command}` | GET/POST | `nodes/qemu/agent` | the generic commands only (ping, info, get-*, fsfreeze-*, fstrim, suspend-*, shutdown), each on its own verb; answers what `VM.SetAgentResult`/`FailAgentCommand` seeded, a guest error with HTTP 200 like Proxmox; a guest with `VM.ModelAgentFreeze` keeps the freeze state, so the fsfreeze commands answer it unless seeded (a freeze reports one filesystem), and while frozen every command but status, thaw, info and ping answers a `CommandNotFound` guest error like qemu-ga, and starting, stopping or resetting the guest thaws it; 500 for a stopped guest, no `agent` enabled, or an unseeded command. Exec, file and set-user-password are not modeled |
 | `/nodes/{node}/qemu/{vmid}/unlink` | PUT | `nodes/qemu` | moves the given keys to `unusedN`, mirroring real Proxmox's default unlink behavior |
 | `/nodes/{node}/qemu/{vmid}/move_disk` | POST | `nodes/qemu` | reassigns a volume's storage/vmid in state |
 | `/nodes/{node}/storage` | GET | `nodes/storage` | `content` filter honored against `WithContentTypes`; a storage seeded without it accepts every type |
@@ -429,8 +434,18 @@ cluster.ClearFaults()
 A fault matches the route alone, never "the n-th call": a test that fails
 the third `GET .../config` would break whenever the caller's read count
 changes, without its behavior changing. `WithFaultMessage` sets the error
-text. `Cluster.Client` retries a failed request with millisecond waits, so
-faults don't slow a test down.
+text and `WithFaultStatus` the HTTP status, which must be 400 to 599.
+`Cluster.HoldRequests(route, hold)` fails nothing: it handles each matching
+request at once and holds the answer until `hold` returns, as Proxmox applies
+a request whose client gave up waiting and only loses the answer. `hold` gets
+the request's context, and the answer comes when `hold` returns or the request
+ends, whether the client gave up or the cluster closed. A test can act while a
+call is in flight. A guest agent
+command also matches a fault on its own route, such as
+`POST /nodes/{node}/qemu/{vmid}/agent/fsfreeze-thaw`, and that fault wins
+over one on the route `POST /nodes/{node}/qemu/{vmid}/agent/{command}` all
+of them share. `Cluster.Client` retries a failed request with millisecond
+waits, so faults don't slow a test down.
 
 ## 10. Error responses & the `Is*` predicates
 
