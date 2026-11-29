@@ -213,6 +213,11 @@ func WithStatus(s qemu.VMStatus) VMOption
 // answers HTTP 200, with {"error": {"class", "desc"}} as the result.
 // Either is answered only while the guest runs with the agent enabled.
 func (v *VM) SetAgentResult(command string, result any) *VM
+
+// SetAgentFreeze makes the guest keep the freeze state of its filesystems:
+// the fsfreeze commands answer it unless seeded, and while frozen the agent
+// refuses every command but status, thaw, info and ping.
+func (v *VM) SetAgentFreeze(on bool) *VM
 func (v *VM) FailAgentCommand(command, class, desc string) *VM
 
 type StorageOption func(*storageState)
@@ -298,7 +303,7 @@ structure that could drift from what the client actually sends.
 | `/nodes/{node}/qemu/{vmid}/cloudinit` | PUT | `nodes/qemu` | only checks the guest exists; no drive contents are modeled |
 | `/nodes/{node}/qemu/{vmid}/firewall/options` | GET/PUT | `nodes/qemu/firewall` | |
 | `/nodes/{node}/qemu/{vmid}/firewall/rules[/{pos}]` | GET/POST/PUT/DELETE | `nodes/qemu/firewall` | POST inserts at position 0 and ignores `pos`, like pve-firewall; PUT `moveto` repositions; DELETE renumbers |
-| `/nodes/{node}/qemu/{vmid}/agent/{command}` | GET/POST | `nodes/qemu/agent` | the generic commands only (ping, info, get-*, fsfreeze-*, fstrim, suspend-*, shutdown), each on its own verb; answers what `VM.SetAgentResult`/`FailAgentCommand` seeded, a guest error with HTTP 200 like Proxmox; 500 for a stopped guest, no `agent` enabled, or an unseeded command. Exec, file and set-user-password are not modeled |
+| `/nodes/{node}/qemu/{vmid}/agent/{command}` | GET/POST | `nodes/qemu/agent` | the generic commands only (ping, info, get-*, fsfreeze-*, fstrim, suspend-*, shutdown), each on its own verb; answers what `VM.SetAgentResult`/`FailAgentCommand` seeded, a guest error with HTTP 200 like Proxmox; a guest with `VM.SetAgentFreeze` keeps the freeze state, so the fsfreeze commands answer it unless seeded, and while frozen every command but status, thaw, info and ping answers a `CommandNotFound` guest error like qemu-ga, and starting, stopping or resetting the guest thaws it; 500 for a stopped guest, no `agent` enabled, or an unseeded command. Exec, file and set-user-password are not modeled |
 | `/nodes/{node}/qemu/{vmid}/unlink` | PUT | `nodes/qemu` | moves the given keys to `unusedN`, mirroring real Proxmox's default unlink behavior |
 | `/nodes/{node}/qemu/{vmid}/move_disk` | POST | `nodes/qemu` | reassigns a volume's storage/vmid in state |
 | `/nodes/{node}/storage` | GET | `nodes/storage` | `content` filter honored against `WithContentTypes`; a storage seeded without it accepts every type |

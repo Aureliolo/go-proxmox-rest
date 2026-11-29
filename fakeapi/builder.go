@@ -198,12 +198,18 @@ func (v *VM) SetAgentResult(command string, result any) *VM {
 // the request still succeeds with HTTP 200 and carries the agent's
 // {"error": {"class": ..., "desc": ...}} as the command's result.
 func (v *VM) FailAgentCommand(command, class, desc string) *VM {
-	type agentError struct {
-		Class string `json:"class"`
-		Desc  string `json:"desc"`
-	}
-
 	return v.SetAgentResult(command, map[string]agentError{"error": {Class: class, Desc: desc}})
+}
+
+// SetAgentFreeze makes the guest keep the freeze state of its filesystems,
+// as qemu-ga does. See handleQemuAgent for what it changes.
+func (v *VM) SetAgentFreeze(on bool) *VM {
+	v.state.mu.Lock()
+	defer v.state.mu.Unlock()
+
+	v.vm.freezeModel = on
+
+	return v
 }
 
 // Container is the seeding/mutation handle for one LXC container,

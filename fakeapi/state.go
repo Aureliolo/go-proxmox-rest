@@ -164,6 +164,11 @@ type vmState struct {
 	// agentResults holds each guest agent command's seeded result, keyed
 	// by command name. See VM.SetAgentResult and VM.FailAgentCommand.
 	agentResults map[string]json.RawMessage
+
+	// freezeModel and frozen are the opt-in freeze state of the guest's
+	// filesystems. See VM.SetAgentFreeze and handleQemuAgent.
+	freezeModel bool
+	frozen      bool
 }
 
 // poolState is one resource pool and its QEMU guest members, in the
