@@ -89,6 +89,18 @@ func (s *clusterState) startTask(ctx context.Context, node, typ, id string, appl
 	return upid
 }
 
+// onTaskFail registers undo to run if a test fails the manual-mode task
+// upid, for a request that took something, such as a lock, that a failed
+// Proxmox task gives back. A task that has finished needs none.
+func (s *clusterState) onTaskFail(upid string, undo func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if ts := s.tasks[upid]; ts != nil && ts.running {
+		ts.undo = undo
+	}
+}
+
 // finishTask records apply's outcome on ts and clears its running flag.
 // Called either synchronously by startTask (instant mode) or later by
 // TaskController.Complete (manual mode).
@@ -163,10 +175,20 @@ func (tc *TaskController) Running() []string {
 func (tc *TaskController) Fail(upid, message string) {
 	tc.state.mu.Lock()
 	ts := tc.state.tasks[upid]
+
+	var undo func()
+	if ts != nil && ts.running {
+		undo = ts.undo
+	}
+
 	tc.state.mu.Unlock()
 
 	if ts == nil {
 		return
+	}
+
+	if undo != nil {
+		undo()
 	}
 
 	finishTask(tc.state, ts, fmt.Errorf("%s", message))

@@ -165,6 +165,21 @@ func (n *Node) AddVM(vmid int, cfg *qemu.Config, opts ...VMOption) *VM {
 	return &VM{state: n.state, vm: vm}
 }
 
+// VM returns the QEMU guest vmid on this node, one the code under test
+// created included, so a test can seed it further. It returns nil if the
+// node has no such guest.
+func (n *Node) VM(vmid int) *VM {
+	n.state.mu.Lock()
+	defer n.state.mu.Unlock()
+
+	vm := n.node.guests[vmid]
+	if vm == nil {
+		return nil
+	}
+
+	return &VM{state: n.state, vm: vm}
+}
+
 // SetAgentResult seeds what the guest agent answers to command (e.g.
 // "get-osinfo"), as the result of Proxmox's {"result": ...} reply. result
 // is marshaled to JSON; a json.RawMessage passes through as is, which lets
@@ -204,6 +219,40 @@ func (v *VM) FailAgentCommand(command, class, desc string) *VM {
 	}
 
 	return v.SetAgentResult(command, map[string]agentError{"error": {Class: class, Desc: desc}})
+}
+
+// SnapshotOption configures a snapshot at seed time.
+type SnapshotOption func(*snapshotState)
+
+// WithSnapshotState seeds the snapshot's snapstate, "prepare" or
+// "delete", as Proxmox leaves it on a snapshot whose task died partway.
+func WithSnapshotState(state string) SnapshotOption {
+	return func(s *snapshotState) { s.snapstate = state }
+}
+
+// AddSnapshot seeds a snapshot called name as the guest's newest, with cfg
+// as its config, drives included. It panics for a name Proxmox refuses or
+// one the guest already has.
+func (v *VM) AddSnapshot(name string, cfg *qemu.Config, opts ...SnapshotOption) *VM {
+	if msg, status := snapshotNameError(name); status != 0 {
+		panic(fmt.Sprintf("fakeapi: snapshot %q: %s", name, msg))
+	}
+
+	s := &snapshotState{name: name, snaptime: time.Now().Unix(), cfg: flattenConfig(cfg)}
+	for _, opt := range opts {
+		opt(s)
+	}
+
+	v.state.mu.Lock()
+	defer v.state.mu.Unlock()
+
+	if findSnapshot(v.vm, name) != nil {
+		panic(fmt.Sprintf("fakeapi: snapshot %q already exists", name))
+	}
+
+	v.vm.snapshots = append(v.vm.snapshots, s)
+
+	return v
 }
 
 // Container is the seeding/mutation handle for one LXC container,

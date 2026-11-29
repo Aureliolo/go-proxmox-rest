@@ -110,13 +110,36 @@ func cloneUUID(vmid int) string {
 	return fmt.Sprintf("00000000-0000-4000-8000-%012d", vmid)
 }
 
+// cloneSource returns a copy of the config a clone of src copies: its own
+// or, with snapname, that snapshot's, drives included. A locked src is
+// refused, as Proxmox does before it starts the task. Called with state.mu
+// held.
+func cloneSource(src *vmState, snapname string) (map[string]string, error) {
+	if lock := src.cfg["lock"]; lock != "" {
+		return nil, fmt.Errorf("VM is locked (%s)", lock)
+	}
+
+	if snapname == "" {
+		return cloneStringMap(src.cfg), nil
+	}
+
+	s := findSnapshot(src, snapname)
+	if s == nil {
+		return nil, fmt.Errorf("snapshot '%s' does not exist", snapname)
+	}
+
+	return cloneStringMap(s.cfg), nil
+}
+
 // handleQemuClone backs POST /nodes/{node}/qemu/{vmid}/clone — Clone. A
 // clone is a task: the new guest appears once it completes. Each source
 // disk becomes a new "vm-<newid>-disk-<n>" volume on the target storage
 // (or the source disk's own storage), a native cloud-init drive a new
 // "vm-<newid>-cloudinit" one, network devices get new MAC
 // addresses and smbios1 a new UUID, and the guest joins pool if given.
-// Linked clones are not distinguished from full ones.
+// Linked clones are not distinguished from full ones. With snapname the
+// clone takes that snapshot's config and drives, and a locked source is
+// refused with "VM is locked (<lock>)".
 func handleQemuClone(w http.ResponseWriter, r *http.Request, n *nodeState) {
 	vmid, ok := pathVMID(w, r)
 	if !ok {
@@ -171,8 +194,13 @@ func handleQemuClone(w http.ResponseWriter, r *http.Request, n *nodeState) {
 		return
 	}
 
-	srcCfg := cloneStringMap(src.cfg)
+	srcCfg, err := cloneSource(src, q.Get("snapname"))
 	cs.mu.Unlock()
+
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error(), nil)
+		return
+	}
 
 	name := q.Get("name")
 	description, hasDescription := q["description"]
@@ -279,6 +307,7 @@ func handleQemuClone(w http.ResponseWriter, r *http.Request, n *nodeState) {
 // real Proxmox it refuses a running guest. The task removes the guest, its
 // own disk volumes (see ownsVolume) from this node's storages, and its pool
 // membership; volumes it merely references, such as an attached ISO, stay.
+// The task fails for a locked guest, as clone does, unless it is suspended.
 func handleQemuDelete(w http.ResponseWriter, r *http.Request, n *nodeState) {
 	vmid, ok := pathVMID(w, r)
 	if !ok {
@@ -304,6 +333,12 @@ func handleQemuDelete(w http.ResponseWriter, r *http.Request, n *nodeState) {
 	upid := cs.startTask(r.Context(), n.name, "qmdestroy", strconv.Itoa(vmid), func() error {
 		cs.mu.Lock()
 		defer cs.mu.Unlock()
+
+		// Proxmox's destroy refuses a locked guest inside the task, unless
+		// it is suspended.
+		if lock := vm.cfg["lock"]; lock != "" && lock != "suspended" {
+			return fmt.Errorf("VM is locked (%s)", lock)
+		}
 
 		for k, v := range vm.cfg {
 			if !diskKeyPattern.MatchString(k) {
